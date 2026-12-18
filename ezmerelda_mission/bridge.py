@@ -32,7 +32,8 @@ _REFUSED_KEYS = {
 
 
 def load_key(env_var: str) -> bytes:
-    """Load a 32-byte key as hex from the environment. No defaults."""
+    """Load a 32-byte key as hex from the environment. No defaults.
+    Prefer load_credential() in deployment."""
     raw = os.environ.get(env_var, "").strip()
     if not raw:
         raise RuntimeError(f"{env_var} is not set; refusing to run without a provisioned key")
@@ -41,6 +42,37 @@ def load_key(env_var: str) -> bytes:
     except ValueError as exc:
         raise RuntimeError(f"{env_var} must be hex-encoded") from exc
     return check_key(key)
+
+
+def load_credential(name: str) -> bytes:
+    """Hardware-protected credential path, fail-closed.
+
+    Resolution order: systemd credentials directory
+    ($CREDENTIALS_DIRECTORY/<name>, populated from TPM2/encrypted
+    credentials via systemd-creds), then $<NAME>_FILE pointing at a
+    0600/0400 regular file (not a symlink). In flight/bench hardware
+    the file is provisioned from a TPM/HSM/secure element; this code
+    never generates, defaults, or embeds a key.
+    """
+    candidates = []
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        candidates.append(Path(cred_dir) / name)
+    env_file = os.environ.get(name.upper().replace("-", "_") + "_FILE")
+    if env_file:
+        candidates.append(Path(env_file))
+    for path in candidates:
+        if path.is_symlink():
+            raise RuntimeError(f"Credential {path} is a symlink; refusing")
+        if not path.is_file():
+            continue
+        mode = path.stat().st_mode & 0o777
+        if mode & 0o077:
+            raise RuntimeError(
+                f"Credential {path} has mode {oct(mode)}; require 0600 or stricter")
+        return check_key(bytes.fromhex(path.read_text().strip()))
+    raise RuntimeError(
+        f"No provisioned credential '{name}' found; refusing to run keyless")
 
 
 def check_key(key: bytes) -> bytes:
@@ -67,6 +99,7 @@ class FlightRecorder:
         self.log_path = Path(log_path)
         self.key = check_key(key)
         self.recovered_torn_tail = False
+        self.seq = 0
         self.prev_hash = self._recover()
 
     def _sign(self, body: dict, prev_hash: str) -> str:
@@ -88,6 +121,8 @@ class FlightRecorder:
                 record = json.loads(line)
                 if record["prev_hash"] != prev:
                     raise ValueError("prev_hash linkage broken")
+                if record["body"].get("seq") != self.seq + 1:
+                    raise ValueError("record sequence continuity broken")
                 expected = self._sign(record["body"], record["prev_hash"])
                 if not hmac.compare_digest(expected, record["hmac_sha256"]):
                     raise ValueError("signature mismatch")
@@ -103,11 +138,14 @@ class FlightRecorder:
                 raise RuntimeError(
                     f"TAMPER/CORRUPTION at flight recorder line {idx + 1}: {exc}") from exc
             prev = record["hmac_sha256"]
+            self.seq += 1
             valid_bytes += len(line) + 1
         return prev
 
     def append(self, event_type: str, data: dict) -> str:
+        self.seq += 1
         body = {
+            "seq": self.seq,
             "monotonic_ns": time.monotonic_ns(),
             "utc_epoch_s": round(time.time(), 6),
             "event_type": event_type,
@@ -192,6 +230,26 @@ class MissionBusSigner:
         return frame + hmac.new(self.key, frame, hashlib.sha256).digest()
 
 
+def compute_confidence_bps(margin_scaled: int, spread_scaled: int, age_ms: int) -> int:
+    """Evidence-derived confidence bound in basis points.
+
+    Not a hardcoded score and not a probability claim: a documented,
+    monotonic penalty function of physical margin, sensor agreement,
+    and freshness. The kernel independently recomputes a ceiling from
+    its own sensor spread/age and rejects claims above it, so this
+    value can only ever abstain earlier — never authorize more.
+
+    penalties: margin <6000 -> scaled shortfall; spread 1bp per scaled
+    unit (cap 2000); age 1bp per ms (cap 1000). Cap 9900.
+    """
+    if margin_scaled <= 0:
+        return 0
+    margin_penalty = 0 if margin_scaled >= 6_000 else (6_000 - margin_scaled)
+    spread_penalty = min(2_000, max(0, spread_scaled))
+    age_penalty = min(1_000, max(0, age_ms))
+    return max(0, min(9_900, 10_000 - margin_penalty - spread_penalty - age_penalty))
+
+
 class EzmereldaSandbox:
     """Advisory only. Allowlisted intents, negation-safe, abstains when
     telemetry does not support the proposal. Holds no keys."""
@@ -229,19 +287,18 @@ class EzmereldaSandbox:
 
         o2 = telemetry.get("o2_kpa_scaled")
         pressure = telemetry.get("pressure_kpa_scaled")
-        if not isinstance(o2, int) or not isinstance(pressure, int):
+        spread = telemetry.get("sensor_spread_scaled")
+        age_ms = telemetry.get("sensor_age_ms")
+        # Incomplete data stays unknown: no nominal defaults, ever.
+        if not all(isinstance(v, int) for v in (o2, pressure, spread, age_ms)):
             self.recorder.append("SAFE_ABSTENTION",
-                                 {"reason": "telemetry_missing_or_malformed"})
+                                 {"reason": "telemetry_incomplete_or_malformed"})
             return None
-        # Confidence from physical margin, not from the model's say-so.
-        if action == "boost_oxygen":
-            margin = 110_000 - o2
-            confidence = 9_800 if margin >= 6_000 else 4_000
-        else:
-            margin = pressure - 95_000
-            confidence = 9_800 if margin >= 6_000 else 4_000
+        margin = (110_000 - o2) if action == "boost_oxygen" else (pressure - 95_000)
+        confidence = compute_confidence_bps(margin, spread, age_ms)
         evidence = {"o2_kpa_scaled": o2, "pressure_kpa_scaled": pressure,
-                    "margin_scaled": margin}
+                    "margin_scaled": margin, "sensor_spread_scaled": spread,
+                    "sensor_age_ms": age_ms}
         if confidence < self.MIN_CONFIDENCE_BPS:
             self.recorder.append("SAFE_ABSTENTION",
                                  {"action": action, "confidence_bps": confidence,

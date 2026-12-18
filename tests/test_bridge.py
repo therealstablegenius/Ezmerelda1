@@ -9,11 +9,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ezmerelda_mission.bridge import (
     FRAME_FORMAT, FRAME_LEN, EzmereldaSandbox, FlightRecorder,
-    MissionBusSigner, SeqCounter, check_key,
+    MissionBusSigner, SeqCounter, check_key, compute_confidence_bps,
+    load_credential,
 )
+import os
+from unittest import mock
 
 TEST_KEY = bytes([7] * 32)  # test-only; matches Rust kernel test key
-TELEMETRY = {"o2_kpa_scaled": 101300, "pressure_kpa_scaled": 101300}
+TELEMETRY = {"o2_kpa_scaled": 101300, "pressure_kpa_scaled": 101300,
+             "sensor_spread_scaled": 0, "sensor_age_ms": 0}
 
 
 class BridgeTests(unittest.TestCase):
@@ -93,6 +97,34 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(recovered.recovered_torn_tail)
         recovered.append("B", {"n": 2})  # chain continues from last valid
         self.assertFalse(FlightRecorder(str(path), TEST_KEY).recovered_torn_tail)
+
+    def test_confidence_is_evidence_derived_not_hardcoded(self):
+        perfect = compute_confidence_bps(8700, 0, 0)
+        disagreeing = compute_confidence_bps(8700, 1000, 0)
+        stale = compute_confidence_bps(8700, 0, 500)
+        thin_margin = compute_confidence_bps(1000, 0, 0)
+        self.assertGreater(perfect, disagreeing)
+        self.assertGreater(perfect, stale)
+        self.assertLess(thin_margin, 9500)
+        self.assertEqual(compute_confidence_bps(0, 0, 0), 0)
+        self.assertLessEqual(perfect, 9900)
+
+    def test_incomplete_telemetry_abstains(self):
+        for telemetry in ({"o2_kpa_scaled": 101300},
+                          {**TELEMETRY, "sensor_spread_scaled": None},
+                          {**TELEMETRY, "sensor_age_ms": "fresh"}):
+            self.assertIsNone(
+                self.sandbox.evaluate_operator_intent("boost oxygen", telemetry))
+
+    def test_credential_file_permissions_enforced(self):
+        key_file = self.dir / "bus-key"
+        key_file.write_text(TEST_KEY.hex())
+        os.chmod(key_file, 0o644)
+        with mock.patch.dict(os.environ, {"BUS_KEY_FILE": str(key_file)}):
+            with self.assertRaises(RuntimeError):
+                load_credential("bus-key")
+            os.chmod(key_file, 0o600)
+            self.assertEqual(load_credential("bus-key"), TEST_KEY)
 
     def test_seq_persists_across_restart(self):
         counter = SeqCounter(str(self.dir / "seq2.txt"))

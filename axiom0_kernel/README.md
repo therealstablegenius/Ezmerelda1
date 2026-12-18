@@ -1,4 +1,6 @@
-# AXIOM0 Safety Kernel (Rust, no_std)
+# AXIOM0 High-Assurance Safety Kernel V2 (Rust, no_std)
+
+**NASA-inspired engineering architecture** — assurance case in `../assurance/` (requirements, hazard analysis, traceability, lifecycle gates).
 
 Howard Rice · AXIOM0 → Ollama → Ezmerelda
 
@@ -86,6 +88,22 @@ Operator ──► EzmereldaSandbox (Python, no keys, advisory only)
 | Authentication & replay protection | HMAC-SHA256, monotonic seq, constant-time compare | NIST SP 800-193 style |
 | AI isolation & safe abstention | Keyless proposer, margin-based confidence, abstention | — |
 | Forensic recording | Hash-linked HMAC JSONL, fsync, boot verification | — |
+
+## V2 critical-requirements closure
+
+SafeHold blocks every actuating action (mode-matrix tested); sensor
+timestamps/O2/staleness validated on both channels; embedded demo keys
+replaced by hardware-protected credential loading (systemd credentials /
+0600 files, draft keys refused); audit continuity verified by prev-hash
+linkage **and** record sequence; checked fixed-point arithmetic with
+release overflow checks; confidence is an evidence-derived bound the
+kernel independently ceilings from its own sensor spread/freshness;
+missing telemetry stays unknown (None) and inhibits actuation; accepted
+commands stay pending until sensors physically confirm, else SafeHold;
+proposer/signer isolation is OS-level (deploy/ systemd units, separate
+users, keyless proposer); requirements/hazards/traceability/assurance
+lifecycle documented in `../assurance/`, with independent evaluation as
+an explicit open gate.
 
 ## Test
 

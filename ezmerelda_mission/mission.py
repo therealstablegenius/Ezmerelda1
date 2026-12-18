@@ -51,18 +51,22 @@ ALLOWLIST = frozenset({
 
 @dataclass
 class TelemetryState:
-    oxygen_kpa: float = 101.3
-    cabin_pressure_kpa: float = 101.3
-    hull_integrity: float = 99.8
-    threat_level: str = "NOMINAL"
+    """Unknown until measured. Missing telemetry is None, never a
+    nominal default — the gate denies actuation on unknown state."""
+    oxygen_kpa: Optional[float] = None
+    cabin_pressure_kpa: Optional[float] = None
+    hull_integrity: Optional[float] = None
+    threat_level: str = "UNKNOWN"
 
     def __post_init__(self):
         for name in ("oxygen_kpa", "cabin_pressure_kpa", "hull_integrity"):
             v = getattr(self, name)
+            if v is None:
+                continue
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-                raise ValueError(f"{name} must be a finite number")
+                raise ValueError(f"{name} must be a finite number or None (unknown)")
             setattr(self, name, float(v))
-        if not 0.0 <= self.hull_integrity <= 100.0:
+        if self.hull_integrity is not None and not 0.0 <= self.hull_integrity <= 100.0:
             raise ValueError("hull_integrity must be within 0..100")
 
 
@@ -177,6 +181,9 @@ class DeterministicSafetyGate:
                 "Autonomous actuation of non-allowlisted subsystems is prohibited.")
         if not armed:
             return GateDecision(False, "LOCKED: physical ARM interlock is not active.")
+        if state.oxygen_kpa is None or state.cabin_pressure_kpa is None:
+            return GateDecision(False, "UNKNOWN_TELEMETRY: state not measured; "
+                                       "missing data is unknown, not nominal.")
         if not 0.0 < value <= MAX_STEP:
             return GateDecision(
                 False, f"DENIED: value {value} outside permitted step (0, {MAX_STEP}] kPa.")
@@ -369,6 +376,8 @@ class SentientMissionAssistant:
     def check_pressure(self) -> Optional[str]:
         """Proactive awareness: alert once per threshold crossing, reset on
         recovery. Reports only; claims no actuation it did not perform."""
+        if self.telemetry.cabin_pressure_kpa is None:
+            return None  # unknown is reported as unknown, never as nominal
         low = self.telemetry.cabin_pressure_kpa < MIN_CABIN_PRESSURE
         if low and not self._pressure_alert_active:
             self._pressure_alert_active = True
