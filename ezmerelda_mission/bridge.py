@@ -230,7 +230,8 @@ class MissionBusSigner:
         return frame + hmac.new(self.key, frame, hashlib.sha256).digest()
 
 
-def compute_confidence_bps(margin_scaled: int, spread_scaled: int, age_ms: int) -> int:
+def compute_confidence_bps(margin_scaled: int, spread_scaled: int, age_ms: int,
+                           full_margin: int = 6_000) -> int:
     """Evidence-derived confidence bound in basis points.
 
     Not a hardcoded score and not a probability claim: a documented,
@@ -244,7 +245,7 @@ def compute_confidence_bps(margin_scaled: int, spread_scaled: int, age_ms: int) 
     """
     if margin_scaled <= 0:
         return 0
-    margin_penalty = 0 if margin_scaled >= 6_000 else (6_000 - margin_scaled)
+    margin_penalty = 0 if margin_scaled >= full_margin else (full_margin - margin_scaled)
     spread_penalty = min(2_000, max(0, spread_scaled))
     age_penalty = min(1_000, max(0, age_ms))
     return max(0, min(9_900, 10_000 - margin_penalty - spread_penalty - age_penalty))
@@ -285,8 +286,8 @@ class EzmereldaSandbox:
             self.recorder.append("NO_ACTION_ADVISORY", {"transcript": text})
             return None
 
-        o2 = telemetry.get("o2_kpa_scaled")
-        pressure = telemetry.get("pressure_kpa_scaled")
+        o2 = telemetry.get("o2_partial_pa")
+        pressure = telemetry.get("pressure_pa")
         spread = telemetry.get("sensor_spread_scaled")
         age_ms = telemetry.get("sensor_age_ms")
         # Incomplete data stays unknown: no nominal defaults, ever.
@@ -294,9 +295,10 @@ class EzmereldaSandbox:
             self.recorder.append("SAFE_ABSTENTION",
                                  {"reason": "telemetry_incomplete_or_malformed"})
             return None
-        margin = (110_000 - o2) if action == "boost_oxygen" else (pressure - 95_000)
-        confidence = compute_confidence_bps(margin, spread, age_ms)
-        evidence = {"o2_kpa_scaled": o2, "pressure_kpa_scaled": pressure,
+        margin = (25_000 - o2) if action == "boost_oxygen" else (pressure - 95_000)
+        confidence = compute_confidence_bps(margin, spread, age_ms,
+                                            full_margin=3_000 if action == "boost_oxygen" else 6_000)
+        evidence = {"o2_partial_pa": o2, "pressure_pa": pressure,
                     "margin_scaled": margin, "sensor_spread_scaled": spread,
                     "sensor_age_ms": age_ms}
         if confidence < self.MIN_CONFIDENCE_BPS:

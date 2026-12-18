@@ -24,7 +24,7 @@ def boost(v):
 class GateTests(unittest.TestCase):
     def setUp(self):
         self.gate = DeterministicSafetyGate(cooldown=30)
-        self.state = TelemetryState(oxygen_kpa=101.3, cabin_pressure_kpa=101.3, hull_integrity=99.8)
+        self.state = TelemetryState(oxygen_partial_kpa=21.3, cabin_pressure_kpa=101.3, hull_integrity=99.8)
 
     def test_approved_inside_envelope_when_armed(self):
         self.assertTrue(self.gate.verify(vent(1.0), self.state, armed=True).approved)
@@ -41,9 +41,9 @@ class GateTests(unittest.TestCase):
         self.assertFalse(self.gate.verify(vent(0.0), self.state, armed=True).approved)
 
     def test_resulting_state_must_stay_in_envelope(self):
-        low = TelemetryState(oxygen_kpa=101.3, cabin_pressure_kpa=95.5)
+        low = TelemetryState(oxygen_partial_kpa=21.3, cabin_pressure_kpa=95.5)
         self.assertFalse(self.gate.verify(vent(1.0), low, armed=True).approved)
-        high = TelemetryState(oxygen_kpa=109.5, cabin_pressure_kpa=101.3)
+        high = TelemetryState(oxygen_partial_kpa=24.5, cabin_pressure_kpa=101.3)
         self.assertFalse(self.gate.verify(boost(1.0), high, armed=True).approved)
 
     def test_ordnance_and_unknown_denied(self):
@@ -121,7 +121,7 @@ class AssistantTests(unittest.TestCase):
         a = SentientMissionAssistant(
             engine=StubEngine({"spoken_text": "Venting now.", "tool_call": vent(1.0)}),
             armed=lambda: False)
-        a.update_telemetry(oxygen_kpa=101.3, cabin_pressure_kpa=101.3)
+        a.update_telemetry(oxygen_partial_kpa=21.3, cabin_pressure_kpa=101.3)
         before = a.telemetry.cabin_pressure_kpa
         spoken = a.handle_operator_text("vent atmosphere")
         self.assertIn("blocked", spoken.lower())
@@ -131,7 +131,7 @@ class AssistantTests(unittest.TestCase):
         a = SentientMissionAssistant(
             engine=StubEngine({"spoken_text": "Requesting vent.", "tool_call": vent(1.0)}),
             armed=lambda: True)
-        a.update_telemetry(oxygen_kpa=101.3, cabin_pressure_kpa=101.3)
+        a.update_telemetry(oxygen_partial_kpa=21.3, cabin_pressure_kpa=101.3)
         spoken = a.handle_operator_text("vent atmosphere")
         self.assertIn("Executed", spoken)
         self.assertAlmostEqual(a.telemetry.cabin_pressure_kpa, 100.3)

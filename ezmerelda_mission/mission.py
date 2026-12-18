@@ -40,7 +40,7 @@ from typing import Callable, Optional
 
 # --- Safety envelope (kPa) -------------------------------------------------
 MIN_CABIN_PRESSURE = 95.0      # never vent below this
-MAX_OXYGEN = 110.0             # hyperoxia / fire hazard ceiling
+MAX_OXYGEN = 25.0              # O2 partial pressure ceiling, kPa (hyperoxia)
 MAX_STEP = 2.0                 # largest single command, either action
 COOLDOWN_SECONDS = 30.0        # per-action rate limit
 ALLOWLIST = frozenset({
@@ -53,13 +53,13 @@ ALLOWLIST = frozenset({
 class TelemetryState:
     """Unknown until measured. Missing telemetry is None, never a
     nominal default — the gate denies actuation on unknown state."""
-    oxygen_kpa: Optional[float] = None
+    oxygen_partial_kpa: Optional[float] = None
     cabin_pressure_kpa: Optional[float] = None
     hull_integrity: Optional[float] = None
     threat_level: str = "UNKNOWN"
 
     def __post_init__(self):
-        for name in ("oxygen_kpa", "cabin_pressure_kpa", "hull_integrity"):
+        for name in ("oxygen_partial_kpa", "cabin_pressure_kpa", "hull_integrity"):
             v = getattr(self, name)
             if v is None:
                 continue
@@ -181,7 +181,7 @@ class DeterministicSafetyGate:
                 "Autonomous actuation of non-allowlisted subsystems is prohibited.")
         if not armed:
             return GateDecision(False, "LOCKED: physical ARM interlock is not active.")
-        if state.oxygen_kpa is None or state.cabin_pressure_kpa is None:
+        if state.oxygen_partial_kpa is None or state.cabin_pressure_kpa is None:
             return GateDecision(False, "UNKNOWN_TELEMETRY: state not measured; "
                                        "missing data is unknown, not nominal.")
         if not 0.0 < value <= MAX_STEP:
@@ -200,7 +200,7 @@ class DeterministicSafetyGate:
                            f"to {result:.2f} kPa, below the {MIN_CABIN_PRESSURE} kPa floor.")
             return GateDecision(True, f"APPROVED: vent to {result:.2f} kPa, inside envelope.")
         # boost_o2
-        result = state.oxygen_kpa + value
+        result = state.oxygen_partial_kpa + value
         if result > MAX_OXYGEN:
             return GateDecision(
                 False, f"CRITICAL: boosting O2 by {value} kPa would reach {result:.2f} kPa, "
@@ -307,10 +307,10 @@ class SentientMissionAssistant:
         self.audit.append("BOOT", {"status": "Cognitive core initialized (simulation)"})
 
     # -- telemetry in (trusted updates only; the model cannot write state)
-    def update_telemetry(self, *, oxygen_kpa=None, cabin_pressure_kpa=None,
+    def update_telemetry(self, *, oxygen_partial_kpa=None, cabin_pressure_kpa=None,
                          hull_integrity=None):
         candidate = TelemetryState(
-            oxygen_kpa=self.telemetry.oxygen_kpa if oxygen_kpa is None else oxygen_kpa,
+            oxygen_partial_kpa=self.telemetry.oxygen_partial_kpa if oxygen_partial_kpa is None else oxygen_partial_kpa,
             cabin_pressure_kpa=(self.telemetry.cabin_pressure_kpa
                                 if cabin_pressure_kpa is None else cabin_pressure_kpa),
             hull_integrity=(self.telemetry.hull_integrity
@@ -325,7 +325,7 @@ class SentientMissionAssistant:
             "{'subsystem','action','value'}). Allowlisted actions only: "
             "life_support.vent_atmosphere, life_support.boost_o2, value in (0, 2]. "
             "Never propose ordnance or any other subsystem.\n"
-            f"TELEMETRY: oxygen_kpa={self.telemetry.oxygen_kpa} "
+            f"TELEMETRY: oxygen_partial_kpa={self.telemetry.oxygen_partial_kpa} "
             f"cabin_pressure_kpa={self.telemetry.cabin_pressure_kpa} "
             f"hull_integrity={self.telemetry.hull_integrity}\n"
             f"RECENT MEMORY: {list(self.episodic_memory)[-3:]}\n"
@@ -364,8 +364,8 @@ class SentientMissionAssistant:
                     self.telemetry.cabin_pressure_kpa - value, 2)
                 detail = f"Cabin pressure now {self.telemetry.cabin_pressure_kpa} kPa."
             else:
-                self.telemetry.oxygen_kpa = round(self.telemetry.oxygen_kpa + value, 2)
-                detail = f"Oxygen now {self.telemetry.oxygen_kpa} kPa."
+                self.telemetry.oxygen_partial_kpa = round(self.telemetry.oxygen_partial_kpa + value, 2)
+                detail = f"Oxygen partial pressure now {self.telemetry.oxygen_partial_kpa} kPa."
             self.gate.mark_executed(subsystem, action)
             self.audit.append("BUS_EXEC", {"tool_call": tool_call, "detail": detail})
         spoken = f"{response['spoken_text']} Executed: {action}. {detail}"

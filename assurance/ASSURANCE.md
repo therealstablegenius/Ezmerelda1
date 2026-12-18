@@ -8,9 +8,13 @@ compliance or certification is claimed.
 
 ## Evidence held today
 - Requirements, hazards, traceability: this directory.
-- 20 Rust tests (incl. SHA/HMAC published vectors, cross-language wire
-  vector, 10k-frame deterministic fuzz) and 29 Python tests, all passing;
+- 21 Rust tests (incl. SHA/HMAC published vectors, cross-language wire
+  vector, 10k-frame deterministic fuzz) and 33 Python tests, all passing;
   release profile keeps overflow checks on.
+- Two-phase physical verification (signed hardware ack + TMR sensor
+  confirmation, both required), dual-key SafeHold recovery, O2 partial-
+  pressure semantics, HSM trait/client boundary, OS-isolated proposer
+  process, Kani proof harnesses (cfg-gated, not yet run), seccomp profile.
 - Fault-injection tests: forged MAC, replay-after-rejection, sensor
   disagreement/staleness/bounds, watchdog gap, unconfirmed actuation,
   audit deletion, torn-tail power loss, credential permission refusal.

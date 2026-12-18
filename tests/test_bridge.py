@@ -16,7 +16,7 @@ import os
 from unittest import mock
 
 TEST_KEY = bytes([7] * 32)  # test-only; matches Rust kernel test key
-TELEMETRY = {"o2_kpa_scaled": 101300, "pressure_kpa_scaled": 101300,
+TELEMETRY = {"o2_partial_pa": 21300, "pressure_pa": 101300,
              "sensor_spread_scaled": 0, "sensor_age_ms": 0}
 
 
@@ -60,13 +60,13 @@ class BridgeTests(unittest.TestCase):
                 self.assertIsNone(result, text)
 
     def test_abstains_without_margin_or_telemetry(self):
-        high_o2 = {"o2_kpa_scaled": 109000, "pressure_kpa_scaled": 101300}
+        high_o2 = {"o2_partial_pa": 24900, "pressure_pa": 101300}
         self.assertIsNone(
             self.sandbox.evaluate_operator_intent("boost oxygen", high_o2))
         self.assertIsNone(
             self.sandbox.evaluate_operator_intent("boost oxygen", {}))
         self.assertIsNone(self.sandbox.evaluate_operator_intent(
-            "boost oxygen", {"o2_kpa_scaled": "high", "pressure_kpa_scaled": 1}))
+            "boost oxygen", {"o2_partial_pa": "high", "pressure_pa": 1}))
 
     def test_vent_proposal(self):
         proposal = self.sandbox.evaluate_operator_intent("vent atmosphere", TELEMETRY)
@@ -110,7 +110,7 @@ class BridgeTests(unittest.TestCase):
         self.assertLessEqual(perfect, 9900)
 
     def test_incomplete_telemetry_abstains(self):
-        for telemetry in ({"o2_kpa_scaled": 101300},
+        for telemetry in ({"o2_partial_pa": 21300},
                           {**TELEMETRY, "sensor_spread_scaled": None},
                           {**TELEMETRY, "sensor_age_ms": "fresh"}):
             self.assertIsNone(

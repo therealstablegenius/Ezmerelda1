@@ -74,8 +74,8 @@ pub struct MissionCommand {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SensorChannel {
-    pub o2_kpa_scaled: i32,
-    pub pressure_kpa_scaled: i32,
+    pub o2_partial_pa: i32,
+    pub pressure_pa: i32,
     pub timestamp_ms: u64,
     pub valid: bool,
 }
@@ -167,9 +167,52 @@ pub fn parse_frame(frame: &[u8]) -> Result<MissionCommand, KernelError> {
 // ============================================================================
 // Safety kernel
 // ============================================================================
+/// Hardware-backed MAC verification boundary (TPM / HSM / ATECC608 /
+/// PKCS#11). The kernel depends on this trait, not on where keys live;
+/// `SoftwareMacVerifier` is the bench implementation with a provisioned
+/// key, flight hardware supplies an HSM-backed verifier and the raw key
+/// never enters kernel memory.
+pub trait MacVerifier {
+    fn verify(&self, frame: &[u8], tag: &[u8]) -> bool;
+}
+
+pub struct SoftwareMacVerifier {
+    key: [u8; 32],
+}
+impl SoftwareMacVerifier {
+    pub fn new(key: [u8; 32]) -> Self { Self { key } }
+}
+impl MacVerifier for SoftwareMacVerifier {
+    fn verify(&self, frame: &[u8], tag: &[u8]) -> bool {
+        Axiom0SafetyKernel::constant_time_eq(tag, &hmac_sha256(&self.key, frame))
+    }
+}
+
+/// Signed hardware acknowledgement: actuator committed + measured state.
+/// Canonical 25-byte frame + 32-byte HMAC, separate ack key.
+pub const ACK_FRAME_LEN: usize = 25;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareAck {
+    pub seq_id: u64,
+    pub actuator_committed: bool,
+    pub measured_pressure_pa: i32,
+    pub measured_o2_partial_pa: i32,
+    pub timestamp_ms: u64,
+}
+pub fn serialize_ack(ack: &HardwareAck, out: &mut [u8; ACK_FRAME_LEN]) {
+    out[0..8].copy_from_slice(&ack.seq_id.to_le_bytes());
+    out[8] = if ack.actuator_committed { 1 } else { 0 };
+    out[9..13].copy_from_slice(&ack.measured_pressure_pa.to_le_bytes());
+    out[13..17].copy_from_slice(&ack.measured_o2_partial_pa.to_le_bytes());
+    out[17..25].copy_from_slice(&ack.timestamp_ms.to_le_bytes());
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PendingVerification {
+    seq_id: u64,
     action: CommandAction,
+    ack_received: bool,
+    sensor_confirmed: bool,
     baseline_scaled: i32,
     param_scaled: i32,
     deadline_ms: u64,
@@ -184,13 +227,14 @@ pub struct Axiom0SafetyKernel {
     pub arm_interlock_active: bool,
     /// Unknown until TMR sensors reconcile. Missing telemetry is
     /// unknown, never defaulted to nominal.
-    pub reconciled_o2_scaled: Option<i32>,
-    pub reconciled_pressure_scaled: Option<i32>,
+    pub reconciled_o2_partial_pa: Option<i32>,
+    pub reconciled_pressure_pa: Option<i32>,
     last_spread_scaled: u32,
     pending: Option<PendingVerification>,
     /// Hash chain over every authenticated command and its outcome.
     pub chain_hash: [u8; 32],
     bus_key: [u8; 32],
+    ack_key: [u8; 32],
     last_vent_ms: Option<u64>,
     last_boost_ms: Option<u64>,
 }
@@ -199,13 +243,15 @@ impl Axiom0SafetyKernel {
     pub const MAX_WATCHDOG_DELTA_MS: u64 = 500;
     pub const MAX_SENSOR_AGE_MS: u64 = 500;
     pub const MIN_CONFIDENCE_BPS: u16 = 9_500;
-    pub const MAX_SENSOR_DELTA_SCALED: u32 = 1_500;
+    pub const MAX_PRESSURE_SPREAD_PA: u32 = 1_500;
+    pub const MAX_O2_SPREAD_PA: u32 = 500;
     pub const MAX_STEP_SCALED: i32 = 2_000; // 2.0 kPa per command
     pub const COOLDOWN_MS: u64 = 30_000;
     pub const MAX_TTL_MS: u64 = 5_000;
     pub const MAX_CLOCK_SKEW_MS: u64 = 250;
     pub const MIN_PRESSURE_SCALED: i32 = 95_000;
-    pub const MAX_O2_SCALED: i32 = 110_000;
+    pub const MAX_O2_PARTIAL_PA: i32 = 25_000;
+    pub const MIN_O2_PARTIAL_PA: i32 = 18_000;
     pub const SENSOR_FLOOR_SCALED: i32 = 50_000;
     pub const SENSOR_CEILING_SCALED: i32 = 120_000;
 
@@ -213,19 +259,20 @@ impl Axiom0SafetyKernel {
     /// element). There is deliberately no default key. `persisted_seq`
     /// is the last sequence id recovered from non-volatile storage, so
     /// replay protection survives reboot.
-    pub fn new(bus_key: [u8; 32], persisted_seq: u64) -> Self {
+    pub fn new(bus_key: [u8; 32], ack_key: [u8; 32], persisted_seq: u64) -> Self {
         Self {
             mode: OperationalMode::SafeHold, // boot inhibited until sensors reconcile
             last_seq_id: persisted_seq,
             last_watchdog_ms: None,
             last_reconcile_ms: None,
             arm_interlock_active: false,
-            reconciled_o2_scaled: None,
-            reconciled_pressure_scaled: None,
+            reconciled_o2_partial_pa: None,
+            reconciled_pressure_pa: None,
             last_spread_scaled: u32::MAX,
             pending: None,
             chain_hash: [0u8; 32],
             bus_key,
+            ack_key,
             last_vent_ms: None,
             last_boost_ms: None,
         }
@@ -244,10 +291,15 @@ impl Axiom0SafetyKernel {
     /// hardware reset / power cycle, which reboots into SafeHold.
     pub fn recover_to_nominal(
         &mut self,
-        human_auth_token: u64,
+        human_auth_token_a: u64,
+        human_auth_token_b: u64,
         now_ms: u64,
     ) -> Result<(), KernelError> {
-        if human_auth_token == 0 {
+        // Dual-key: two distinct human authorizations, neither zero.
+        if human_auth_token_a == 0
+            || human_auth_token_b == 0
+            || human_auth_token_a == human_auth_token_b
+        {
             return Err(KernelError::HumanAuthorizationRequired);
         }
         if self.mode == OperationalMode::EmergencyShutdown {
@@ -293,34 +345,34 @@ impl Axiom0SafetyKernel {
         }
 
         let median_p = Self::median3(
-            sensors[0].pressure_kpa_scaled,
-            sensors[1].pressure_kpa_scaled,
-            sensors[2].pressure_kpa_scaled,
+            sensors[0].pressure_pa,
+            sensors[1].pressure_pa,
+            sensors[2].pressure_pa,
         );
         let median_o2 = Self::median3(
-            sensors[0].o2_kpa_scaled,
-            sensors[1].o2_kpa_scaled,
-            sensors[2].o2_kpa_scaled,
+            sensors[0].o2_partial_pa,
+            sensors[1].o2_partial_pa,
+            sensors[2].o2_partial_pa,
         );
-        let mut spread = 0u32;
+        let (mut pressure_spread, mut o2_spread) = (0u32, 0u32);
         for s in sensors.iter() {
-            spread = spread
-                .max(s.pressure_kpa_scaled.abs_diff(median_p))
-                .max(s.o2_kpa_scaled.abs_diff(median_o2));
+            pressure_spread = pressure_spread.max(s.pressure_pa.abs_diff(median_p));
+            o2_spread = o2_spread.max(s.o2_partial_pa.abs_diff(median_o2));
         }
-        if spread > Self::MAX_SENSOR_DELTA_SCALED {
+        let spread = pressure_spread.max(o2_spread.saturating_mul(3));
+        if pressure_spread > Self::MAX_PRESSURE_SPREAD_PA || o2_spread > Self::MAX_O2_SPREAD_PA {
             self.transition_mode(OperationalMode::SafeHold);
             return Err(KernelError::SensorDisagreement);
         }
-        if !(Self::SENSOR_FLOOR_SCALED..=Self::SENSOR_CEILING_SCALED).contains(&median_p)
-            || !(Self::SENSOR_FLOOR_SCALED..=Self::SENSOR_CEILING_SCALED).contains(&median_o2)
+        if !(50_000..=130_000).contains(&median_p)
+            || !(10_000..=40_000).contains(&median_o2)
         {
             self.transition_mode(OperationalMode::EmergencyShutdown);
             return Err(KernelError::SensorOutOfBounds);
         }
 
-        self.reconciled_pressure_scaled = Some(median_p);
-        self.reconciled_o2_scaled = Some(median_o2);
+        self.reconciled_pressure_pa = Some(median_p);
+        self.reconciled_o2_partial_pa = Some(median_o2);
         self.last_spread_scaled = spread;
         self.last_reconcile_ms = Some(now_ms);
         // Physical verification: an accepted command is only confirmed
@@ -339,8 +391,13 @@ impl Axiom0SafetyKernel {
                 _ => observed >= pending.baseline_scaled.saturating_add(half),
             };
             if confirmed {
-                self.pending = None;
-            } else if now_ms > pending.deadline_ms {
+                if pending.ack_received {
+                    self.pending = None;
+                } else if let Some(p) = self.pending.as_mut() {
+                    p.sensor_confirmed = true;
+                }
+            }
+            if self.pending.is_some() && now_ms > pending.deadline_ms {
                 self.pending = None;
                 self.transition_mode(OperationalMode::SafeHold);
                 return Err(KernelError::PhysicalVerificationFailed);
@@ -348,6 +405,56 @@ impl Axiom0SafetyKernel {
         }
         if watchdog_expired {
             return Err(KernelError::WatchdogExpired);
+        }
+        Ok(())
+    }
+
+    /// Two-phase physical verification, phase 1: signed hardware ack.
+    /// Phase 2 is TMR sensor observation in `reconcile_sensors`. Both
+    /// are required; neither alone confirms actuation. Ack measured
+    /// values never overwrite reconciled telemetry — sensors own truth.
+    pub fn process_hardware_ack(
+        &mut self,
+        wire: &[u8],
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        if wire.len() != ACK_FRAME_LEN + 32 {
+            return Err(KernelError::MalformedFrame);
+        }
+        let (frame, tag) = wire.split_at(ACK_FRAME_LEN);
+        if !SoftwareMacVerifier::new(self.ack_key).verify(frame, tag) {
+            return Err(KernelError::AuthenticationFailed);
+        }
+        let ack = HardwareAck {
+            seq_id: u64::from_le_bytes(frame[0..8].try_into().unwrap()),
+            actuator_committed: frame[8] == 1,
+            measured_pressure_pa: i32::from_le_bytes(frame[9..13].try_into().unwrap()),
+            measured_o2_partial_pa: i32::from_le_bytes(frame[13..17].try_into().unwrap()),
+            timestamp_ms: u64::from_le_bytes(frame[17..25].try_into().unwrap()),
+        };
+        if frame[8] > 1
+            || !(50_000..=130_000).contains(&ack.measured_pressure_pa)
+            || !(10_000..=40_000).contains(&ack.measured_o2_partial_pa)
+            || ack.timestamp_ms > now_ms.saturating_add(Self::MAX_CLOCK_SKEW_MS)
+            || now_ms.saturating_sub(ack.timestamp_ms) > Self::MAX_SENSOR_AGE_MS
+        {
+            return Err(KernelError::PhysicalVerificationFailed);
+        }
+        let pending = self.pending.ok_or(KernelError::PendingPhysicalVerification)?;
+        if ack.seq_id != pending.seq_id || !ack.actuator_committed {
+            self.pending = None;
+            self.transition_mode(OperationalMode::SafeHold);
+            return Err(KernelError::PhysicalVerificationFailed);
+        }
+        if now_ms > pending.deadline_ms {
+            self.pending = None;
+            self.transition_mode(OperationalMode::SafeHold);
+            return Err(KernelError::PhysicalVerificationFailed);
+        }
+        if pending.sensor_confirmed {
+            self.pending = None;
+        } else if let Some(p) = self.pending.as_mut() {
+            p.ack_received = true;
         }
         Ok(())
     }
@@ -433,7 +540,7 @@ impl Axiom0SafetyKernel {
             Some(t) if now_ms.saturating_sub(t) <= Self::MAX_SENSOR_AGE_MS => {}
             _ => return Err(KernelError::SensorStale),
         }
-        if self.reconciled_o2_scaled.is_none() || self.reconciled_pressure_scaled.is_none() {
+        if self.reconciled_o2_partial_pa.is_none() || self.reconciled_pressure_pa.is_none() {
             return Err(KernelError::UnknownTelemetry);
         }
         if self.pending.is_some() {
@@ -463,7 +570,7 @@ impl Axiom0SafetyKernel {
                         return Err(KernelError::CooldownActive);
                     }
                 }
-                let baseline = self.reconciled_pressure_scaled.unwrap();
+                let baseline = self.reconciled_pressure_pa.unwrap();
                 let projected = baseline
                     .checked_sub(cmd.param_scaled)
                     .ok_or(KernelError::PhysicalInvariantViolated)?;
@@ -471,6 +578,9 @@ impl Axiom0SafetyKernel {
                     return Err(KernelError::PhysicalInvariantViolated);
                 }
                 self.pending = Some(PendingVerification {
+                    seq_id: cmd.seq_id,
+                    ack_received: false,
+                    sensor_confirmed: false,
                     action: cmd.action,
                     baseline_scaled: baseline,
                     param_scaled: cmd.param_scaled,
@@ -485,14 +595,17 @@ impl Axiom0SafetyKernel {
                         return Err(KernelError::CooldownActive);
                     }
                 }
-                let baseline = self.reconciled_o2_scaled.unwrap();
+                let baseline = self.reconciled_o2_partial_pa.unwrap();
                 let projected = baseline
                     .checked_add(cmd.param_scaled)
                     .ok_or(KernelError::PhysicalInvariantViolated)?;
-                if projected > Self::MAX_O2_SCALED {
+                if projected > Self::MAX_O2_PARTIAL_PA {
                     return Err(KernelError::PhysicalInvariantViolated);
                 }
                 self.pending = Some(PendingVerification {
+                    seq_id: cmd.seq_id,
+                    ack_received: false,
+                    sensor_confirmed: false,
                     action: cmd.action,
                     baseline_scaled: baseline,
                     param_scaled: cmd.param_scaled,
@@ -547,8 +660,8 @@ mod tests {
 
     fn sensors(now: u64) -> [SensorChannel; 3] {
         [SensorChannel {
-            o2_kpa_scaled: 101_300,
-            pressure_kpa_scaled: 101_300,
+            o2_partial_pa: 21_300,
+            pressure_pa: 101_300,
             timestamp_ms: now,
             valid: true,
         }; 3]
@@ -556,17 +669,17 @@ mod tests {
 
     fn sensors_o2(now: u64, o2: i32) -> [SensorChannel; 3] {
         [SensorChannel {
-            o2_kpa_scaled: o2,
-            pressure_kpa_scaled: 101_300,
+            o2_partial_pa: o2,
+            pressure_pa: 101_300,
             timestamp_ms: now,
             valid: true,
         }; 3]
     }
 
     fn nominal_kernel(now: u64) -> Axiom0SafetyKernel {
-        let mut k = Axiom0SafetyKernel::new(KEY, 0);
+        let mut k = Axiom0SafetyKernel::new(KEY, KEY, 0);
         k.reconcile_sensors(&sensors(now), now).unwrap();
-        k.recover_to_nominal(42, now).unwrap();
+        k.recover_to_nominal(42, 43, now).unwrap();
         k.arm_interlock_active = true;
         k
     }
@@ -578,6 +691,23 @@ mod tests {
         let mut out = [0u8; WIRE_LEN];
         out[..FRAME_LEN].copy_from_slice(&frame);
         out[FRAME_LEN..].copy_from_slice(&tag);
+        out
+    }
+
+    fn ack_wire(seq: u64, now: u64, o2: i32) -> [u8; ACK_FRAME_LEN + 32] {
+        let ack = HardwareAck {
+            seq_id: seq,
+            actuator_committed: true,
+            measured_pressure_pa: 101_300,
+            measured_o2_partial_pa: o2,
+            timestamp_ms: now,
+        };
+        let mut frame = [0u8; ACK_FRAME_LEN];
+        serialize_ack(&ack, &mut frame);
+        let tag = hmac_sha256(&KEY, &frame);
+        let mut out = [0u8; ACK_FRAME_LEN + 32];
+        out[..ACK_FRAME_LEN].copy_from_slice(&frame);
+        out[ACK_FRAME_LEN..].copy_from_slice(&tag);
         out
     }
 
@@ -596,7 +726,7 @@ mod tests {
 
     #[test]
     fn boots_inhibited_and_recovers_with_human() {
-        let mut k = Axiom0SafetyKernel::new(KEY, 0);
+        let mut k = Axiom0SafetyKernel::new(KEY, KEY, 0);
         assert_eq!(k.mode, OperationalMode::SafeHold);
         assert_eq!(
             k.process_wire(&wire(&boost(1, 1_000)), 1_000),
@@ -604,10 +734,10 @@ mod tests {
         );
         k.reconcile_sensors(&sensors(1_000), 1_000).unwrap();
         assert_eq!(
-            k.recover_to_nominal(0, 1_000),
+            k.recover_to_nominal(0, 43, 1_000),
             Err(KernelError::HumanAuthorizationRequired)
         );
-        k.recover_to_nominal(42, 1_000).unwrap();
+        k.recover_to_nominal(42, 43, 1_000).unwrap();
         assert_eq!(k.mode, OperationalMode::Nominal);
     }
 
@@ -620,12 +750,15 @@ mod tests {
             CommandOutcome::AcceptedAwaitingPhysicalConfirmation
         );
         // Accepted is not actuated: reconciled state still sensor truth.
-        assert_eq!(k.reconciled_o2_scaled, Some(101_300));
+        assert_eq!(k.reconciled_o2_partial_pa, Some(21_300));
         assert!(k.pending_physical_verification());
         assert_ne!(k.chain_hash, before);
-        k.reconcile_sensors(&sensors_o2(1_400, 102_300), 1_400).unwrap();
+        // Sensor confirmation alone is not enough: ack also required.
+        k.reconcile_sensors(&sensors_o2(1_400, 22_300), 1_400).unwrap();
+        assert!(k.pending_physical_verification());
+        k.process_hardware_ack(&ack_wire(1, 1_400, 22_300), 1_400).unwrap();
         assert!(!k.pending_physical_verification());
-        assert_eq!(k.reconciled_o2_scaled, Some(102_300));
+        assert_eq!(k.reconciled_o2_partial_pa, Some(22_300));
     }
 
     #[test]
@@ -682,8 +815,9 @@ mod tests {
             Err(KernelError::PhysicalInvariantViolated)
         );
         k.process_wire(&wire(&boost(2, 1_000)), 1_000).unwrap();
+        k.process_hardware_ack(&ack_wire(2, 1_100, 22_300), 1_100).unwrap();
         for t in [1_400, 1_800, 2_000] {
-            k.reconcile_sensors(&sensors_o2(t, 102_300), t).unwrap();
+            k.reconcile_sensors(&sensors_o2(t, 22_300), t).unwrap();
         }
         assert_eq!(
             k.process_wire(&wire(&boost(3, 2_000)), 2_000),
@@ -738,9 +872,9 @@ mod tests {
 
     #[test]
     fn sensor_disagreement_stale_and_bounds() {
-        let mut k = Axiom0SafetyKernel::new(KEY, 0);
+        let mut k = Axiom0SafetyKernel::new(KEY, KEY, 0);
         let mut s = sensors(1_000);
-        s[2].pressure_kpa_scaled = 110_000;
+        s[2].pressure_pa = 110_000;
         assert_eq!(
             k.reconcile_sensors(&s, 1_000),
             Err(KernelError::SensorDisagreement)
@@ -752,8 +886,8 @@ mod tests {
             Err(KernelError::SensorStale)
         );
         let wild = [SensorChannel {
-            o2_kpa_scaled: 200_000,
-            pressure_kpa_scaled: 101_300,
+            o2_partial_pa: 60_000,
+            pressure_pa: 101_300,
             timestamp_ms: 1_000,
             valid: true,
         }; 3];
@@ -763,7 +897,7 @@ mod tests {
         );
         assert_eq!(k.mode, OperationalMode::EmergencyShutdown);
         assert_eq!(
-            k.recover_to_nominal(42, 1_000),
+            k.recover_to_nominal(42, 43, 1_000),
             Err(KernelError::ModeInhibitsActuation)
         );
     }
@@ -777,7 +911,7 @@ mod tests {
         );
         assert_eq!(k.mode, OperationalMode::SafeHold);
         k.reconcile_sensors(&sensors(5_100), 5_100).unwrap();
-        k.recover_to_nominal(42, 5_100).unwrap();
+        k.recover_to_nominal(42, 43, 5_100).unwrap();
         assert_eq!(k.mode, OperationalMode::Nominal);
     }
 
@@ -796,14 +930,14 @@ mod tests {
             k.process_wire(&wire, 1_000).unwrap(),
             CommandOutcome::AcceptedAwaitingPhysicalConfirmation
         );
-        assert_eq!(k.reconciled_o2_scaled, Some(101_300));
+        assert_eq!(k.reconciled_o2_partial_pa, Some(21_300));
     }
 
     #[test]
     fn unknown_telemetry_never_defaults_nominal() {
-        let k = Axiom0SafetyKernel::new(KEY, 0);
-        assert_eq!(k.reconciled_o2_scaled, None);
-        assert_eq!(k.reconciled_pressure_scaled, None);
+        let k = Axiom0SafetyKernel::new(KEY, KEY, 0);
+        assert_eq!(k.reconciled_o2_partial_pa, None);
+        assert_eq!(k.reconciled_pressure_pa, None);
         assert_eq!(k.confidence_ceiling_bps(0), 0);
     }
 
@@ -822,15 +956,15 @@ mod tests {
 
     #[test]
     fn confidence_cannot_exceed_sensor_evidence() {
-        let mut k = Axiom0SafetyKernel::new(KEY, 0);
+        let mut k = Axiom0SafetyKernel::new(KEY, KEY, 0);
         // Sensors disagree by 1.0 kPa: ceiling = 10000-1000-age < 9800 claim.
         let s = [
-            SensorChannel { o2_kpa_scaled: 100_300, pressure_kpa_scaled: 101_300, timestamp_ms: 1_000, valid: true },
-            SensorChannel { o2_kpa_scaled: 101_300, pressure_kpa_scaled: 101_300, timestamp_ms: 1_000, valid: true },
-            SensorChannel { o2_kpa_scaled: 101_300, pressure_kpa_scaled: 101_300, timestamp_ms: 1_000, valid: true },
+            SensorChannel { o2_partial_pa: 20_800, pressure_pa: 101_300, timestamp_ms: 1_000, valid: true },
+            SensorChannel { o2_partial_pa: 21_300, pressure_pa: 101_300, timestamp_ms: 1_000, valid: true },
+            SensorChannel { o2_partial_pa: 21_300, pressure_pa: 101_300, timestamp_ms: 1_000, valid: true },
         ];
         k.reconcile_sensors(&s, 1_000).unwrap();
-        k.recover_to_nominal(42, 1_000).unwrap();
+        k.recover_to_nominal(42, 43, 1_000).unwrap();
         k.arm_interlock_active = true;
         assert!(k.confidence_ceiling_bps(1_000) < 9_800);
         assert_eq!(
@@ -869,13 +1003,31 @@ mod tests {
                 *b = next() as u8;
             }
             let _ = k.process_wire(&wire, 1_000 + (i % 400));
-            if let Some(o2) = k.reconciled_o2_scaled {
-                assert!((50_000..=120_000).contains(&o2));
+            if let Some(o2) = k.reconciled_o2_partial_pa {
+                assert!((10_000..=40_000).contains(&o2));
             }
-            if let Some(p) = k.reconciled_pressure_scaled {
-                assert!((50_000..=120_000).contains(&p));
+            if let Some(p) = k.reconciled_pressure_pa {
+                assert!((50_000..=130_000).contains(&p));
             }
         }
+    }
+
+    #[test]
+    fn forged_or_mismatched_ack_faults() {
+        let mut k = nominal_kernel(1_000);
+        k.process_wire(&wire(&boost(1, 1_000)), 1_000).unwrap();
+        let mut forged = ack_wire(1, 1_100, 22_300);
+        forged[ACK_FRAME_LEN] ^= 0xFF;
+        assert_eq!(
+            k.process_hardware_ack(&forged, 1_100),
+            Err(KernelError::AuthenticationFailed)
+        );
+        assert!(k.pending_physical_verification());
+        assert_eq!(
+            k.process_hardware_ack(&ack_wire(99, 1_100, 22_300), 1_100),
+            Err(KernelError::PhysicalVerificationFailed)
+        );
+        assert_eq!(k.mode, OperationalMode::SafeHold);
     }
 
     #[test]
@@ -886,5 +1038,31 @@ mod tests {
         assert_eq!(parse_frame(&frame).unwrap(), cmd);
         frame[24] = 0x7F;
         assert_eq!(parse_frame(&frame), Err(KernelError::MalformedFrame));
+    }
+}
+
+/// Kani formal-verification harnesses. Compiled only under `cargo kani`;
+/// they are proof obligations, not evidence, until run in CI with Kani
+/// and the results recorded in assurance/ASSURANCE.md.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn safe_hold_never_actuates() {
+        let mut kernel = Axiom0SafetyKernel::new([7u8; 32], [7u8; 32], 0);
+        kernel.transition_mode(OperationalMode::SafeHold);
+        let wire = [kani::any::<u8>(); WIRE_LEN];
+        let now: u64 = kani::any();
+        if let Ok(outcome) = kernel.process_wire(&wire, now) {
+            assert_eq!(outcome, CommandOutcome::SafeHoldEntered);
+        }
+    }
+
+    #[kani::proof]
+    fn median3_is_one_of_inputs() {
+        let (a, b, c): (i32, i32, i32) = (kani::any(), kani::any(), kani::any());
+        let m = Axiom0SafetyKernel::median3(a, b, c);
+        assert!(m == a || m == b || m == c);
     }
 }

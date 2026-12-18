@@ -1,0 +1,16 @@
+{
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
+  "syscalls": [
+    {
+      "names": ["read", "write", "close", "exit", "exit_group", "fstat",
+                "mmap", "munmap", "mprotect", "brk", "rt_sigaction",
+                "rt_sigprocmask", "clock_gettime", "getrandom", "futex",
+                "set_robust_list", "prlimit64", "pipe2", "dup", "dup2",
+                "clone", "wait4", "kill", "tgkill", "sched_yield",
+                "getpid", "gettid", "uname", "readlink", "ioctl"],
+      "action": "SCMP_ACT_ALLOW"
+    }
+  ],
+  "_comment": "Proposer allowlist starting point. Validate against strace on target before enforcing; Python runtime needs vary by version. No socket/connect/openat write paths by design."
+}
