@@ -62,3 +62,14 @@ physical ARM switch, with the LLM read-only. This mission module is the
 same doctrine generalized: any future Ezmerelda surface that lets a
 model propose actions (Guardian, Broadcast, ELI, retail/hotel tenants)
 puts this gate + audit chain between the proposal and the act.
+
+## AXIOM0 safety kernel + advisory bridge
+
+`../axiom0_kernel/` is the Rust (no_std, no unsafe) deterministic kernel
+this doctrine hardens into: TMR sensor reconciliation, HMAC-authenticated
+canonical frames, mode/ARM/human gates, replay defense, latching
+SafeHold/EmergencyShutdown. `bridge.py` is the keyless Ezmerelda proposer,
+the separate human-authorized signer, and the HMAC-signed flight
+recorder. See `../axiom0_kernel/README.md` for the architecture, the
+fix table, and the standards-alignment notes (design targets, no
+certification claimed).

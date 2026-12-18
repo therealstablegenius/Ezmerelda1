@@ -1,0 +1,11 @@
+[package]
+name = "axiom0_kernel"
+version = "0.1.0"
+edition = "2021"
+description = "AXIOM0 deterministic safety kernel: no_std, no unsafe, fixed-point, TMR sensor reconciliation, HMAC-authenticated commands"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true
