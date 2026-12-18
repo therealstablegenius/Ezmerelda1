@@ -74,7 +74,7 @@ if command -v git >/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2
 fi
 # Source manifest: exactly what was verified, by hash.
 find axiom0_kernel/src ezmerelda_mission tests assurance deploy \
-  -type f \( -name '*.rs' -o -name '*.py' -o -name '*.md' -o -name '*.toml' \
+  -type f \( -name '*.rs' -o -name '*.py' -o -name '*.js' -o -name '*.md' -o -name '*.toml' \
   -o -name '*.service' -o -name '*.json' \) -print0 \
   | sort -z | xargs -0 sha256sum > "$report_dir/source-sha256.txt"
 printf 'Source hashes: %s\n' "$report_dir/source-sha256.txt" | tee -a "$summary"
