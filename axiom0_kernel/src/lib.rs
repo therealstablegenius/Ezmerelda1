@@ -180,7 +180,9 @@ pub struct SoftwareMacVerifier {
     key: [u8; 32],
 }
 impl SoftwareMacVerifier {
-    pub fn new(key: [u8; 32]) -> Self { Self { key } }
+    pub fn new(key: [u8; 32]) -> Self {
+        Self { key }
+    }
 }
 impl MacVerifier for SoftwareMacVerifier {
     fn verify(&self, frame: &[u8], tag: &[u8]) -> bool {
@@ -364,9 +366,7 @@ impl Axiom0SafetyKernel {
             self.transition_mode(OperationalMode::SafeHold);
             return Err(KernelError::SensorDisagreement);
         }
-        if !(50_000..=130_000).contains(&median_p)
-            || !(10_000..=40_000).contains(&median_o2)
-        {
+        if !(50_000..=130_000).contains(&median_p) || !(10_000..=40_000).contains(&median_o2) {
             self.transition_mode(OperationalMode::EmergencyShutdown);
             return Err(KernelError::SensorOutOfBounds);
         }
@@ -413,11 +413,7 @@ impl Axiom0SafetyKernel {
     /// Phase 2 is TMR sensor observation in `reconcile_sensors`. Both
     /// are required; neither alone confirms actuation. Ack measured
     /// values never overwrite reconciled telemetry — sensors own truth.
-    pub fn process_hardware_ack(
-        &mut self,
-        wire: &[u8],
-        now_ms: u64,
-    ) -> Result<(), KernelError> {
+    pub fn process_hardware_ack(&mut self, wire: &[u8], now_ms: u64) -> Result<(), KernelError> {
         if wire.len() != ACK_FRAME_LEN + 32 {
             return Err(KernelError::MalformedFrame);
         }
@@ -440,7 +436,9 @@ impl Axiom0SafetyKernel {
         {
             return Err(KernelError::PhysicalVerificationFailed);
         }
-        let pending = self.pending.ok_or(KernelError::PendingPhysicalVerification)?;
+        let pending = self
+            .pending
+            .ok_or(KernelError::PendingPhysicalVerification)?;
         if ack.seq_id != pending.seq_id || !ack.actuator_committed {
             self.pending = None;
             self.transition_mode(OperationalMode::SafeHold);
@@ -481,7 +479,11 @@ impl Axiom0SafetyKernel {
     }
 
     /// Full pipeline over a wire frame (42-byte frame + 32-byte HMAC).
-    pub fn process_wire(&mut self, wire: &[u8], now_ms: u64) -> Result<CommandOutcome, KernelError> {
+    pub fn process_wire(
+        &mut self,
+        wire: &[u8],
+        now_ms: u64,
+    ) -> Result<CommandOutcome, KernelError> {
         if wire.len() != WIRE_LEN {
             return Err(KernelError::MalformedFrame);
         }
@@ -520,9 +522,7 @@ impl Axiom0SafetyKernel {
 
         // SafeHold is the fail-safe direction: always available to an
         // authenticated sender, never gated by confidence or ARM.
-        if cmd.action == CommandAction::TriggerSafeHold
-            && cmd.subsystem != SubsystemId::Ordnance
-        {
+        if cmd.action == CommandAction::TriggerSafeHold && cmd.subsystem != SubsystemId::Ordnance {
             self.transition_mode(OperationalMode::SafeHold);
             self.pending = None;
             return Ok(CommandOutcome::SafeHoldEntered);
@@ -754,9 +754,11 @@ mod tests {
         assert!(k.pending_physical_verification());
         assert_ne!(k.chain_hash, before);
         // Sensor confirmation alone is not enough: ack also required.
-        k.reconcile_sensors(&sensors_o2(1_400, 22_300), 1_400).unwrap();
+        k.reconcile_sensors(&sensors_o2(1_400, 22_300), 1_400)
+            .unwrap();
         assert!(k.pending_physical_verification());
-        k.process_hardware_ack(&ack_wire(1, 1_400, 22_300), 1_400).unwrap();
+        k.process_hardware_ack(&ack_wire(1, 1_400, 22_300), 1_400)
+            .unwrap();
         assert!(!k.pending_physical_verification());
         assert_eq!(k.reconciled_o2_partial_pa, Some(22_300));
     }
@@ -815,7 +817,8 @@ mod tests {
             Err(KernelError::PhysicalInvariantViolated)
         );
         k.process_wire(&wire(&boost(2, 1_000)), 1_000).unwrap();
-        k.process_hardware_ack(&ack_wire(2, 1_100, 22_300), 1_100).unwrap();
+        k.process_hardware_ack(&ack_wire(2, 1_100, 22_300), 1_100)
+            .unwrap();
         for t in [1_400, 1_800, 2_000] {
             k.reconcile_sensors(&sensors_o2(t, 22_300), t).unwrap();
         }
@@ -959,9 +962,24 @@ mod tests {
         let mut k = Axiom0SafetyKernel::new(KEY, KEY, 0);
         // Sensors disagree by 1.0 kPa: ceiling = 10000-1000-age < 9800 claim.
         let s = [
-            SensorChannel { o2_partial_pa: 20_800, pressure_pa: 101_300, timestamp_ms: 1_000, valid: true },
-            SensorChannel { o2_partial_pa: 21_300, pressure_pa: 101_300, timestamp_ms: 1_000, valid: true },
-            SensorChannel { o2_partial_pa: 21_300, pressure_pa: 101_300, timestamp_ms: 1_000, valid: true },
+            SensorChannel {
+                o2_partial_pa: 20_800,
+                pressure_pa: 101_300,
+                timestamp_ms: 1_000,
+                valid: true,
+            },
+            SensorChannel {
+                o2_partial_pa: 21_300,
+                pressure_pa: 101_300,
+                timestamp_ms: 1_000,
+                valid: true,
+            },
+            SensorChannel {
+                o2_partial_pa: 21_300,
+                pressure_pa: 101_300,
+                timestamp_ms: 1_000,
+                valid: true,
+            },
         ];
         k.reconcile_sensors(&s, 1_000).unwrap();
         k.recover_to_nominal(42, 43, 1_000).unwrap();
